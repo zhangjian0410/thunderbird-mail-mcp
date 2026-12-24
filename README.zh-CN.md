@@ -18,12 +18,16 @@
 | 打开写信窗口 | `compose_email` | 调用 Thunderbird 原生 CLI 打开已填写的窗口，由用户继续编辑、保存或发送；接口本身不发送 |
 | 保存原生草稿 | `create_draft` | 通过扩展保存纯文本或 HTML 草稿，支持附件；只保存，不发送 |
 | **直接发送邮件** | **`send_email`** | 通过扩展调用 `compose.sendMessage(..., {mode: "sendNow"})`，支持纯文本、HTML 和附件；无需先调用 `create_draft` 或手动点击发送 |
-| 原生回复或全部回复 | `reply_email` | 用 RFC Message-ID 和账户唯一定位原邮件，通过 `compose.beginReply` 创建真实回复；必须显式提供授权收件人、正文与发件身份，需要扩展 `reply_v1` |
+| 原生回复或全部回复 | `reply_email` | 用 RFC Message-ID 和账户唯一定位原邮件，通过 `compose.beginReply` 创建真实回复；必须显式提供授权收件人、正文与发件身份，需要扩展 `reply_v1` + `reply_preview_v1` |
 | 原生附件转发 | `forward_email` | 用 RFC Message-ID 和账户唯一定位原邮件，通过 `compose.beginForward(..., "forwardAsAttachment")` 保留 Thunderbird 原生 `.eml`，并用来源 raw fingerprint、附件 ID 与 metadata 约束；需要扩展 `forward_v1` |
 | Prepare-only 转发诊断 | `diagnose_forward_preparation`、`get_forward_diagnostic_status` | 创建并检查原生附件转发，不保存草稿或发送，然后尝试关闭目标窗口；须检查 `close_confirmed`。诊断队列与发送队列隔离，需要扩展 `forward_diagnostic_v1` |
 | 查询发送条件和结果 | `get_send_capabilities`、`get_send_status` | 查询扩展在线状态、发件身份、特性及持久请求状态，提供幂等去重和发送副本验证信息 |
 
-查询不修改 mbox，也不标记已读。服务不直接连接 SMTP、POP 或 IMAP；账号认证和真实投递由 Thunderbird 处理。当前版本 **0.12.0**，总计 **16 个工具**；默认 `review` 公布 13 个，`read_only` 公布 10 个，只有 `direct_send` 公布全部 16 个。详见[工具与行为参考](docs/reference.zh-CN.md)。回复、转发和 prepare-only 诊断须加载对应新版扩展并重新连接 MCP；更新文件不代表旧进程已生效。
+查询不修改 mbox，也不标记已读。服务不直接连接 SMTP、POP 或 IMAP；账号认证和真实投递由 Thunderbird 处理。当前版本 **0.12.3**，总计 **16 个工具**；默认 `review` 公布 13 个，`read_only` 公布 10 个，只有 `direct_send` 公布全部 16 个。详见[工具与行为参考](docs/reference.zh-CN.md)。回复、转发和 prepare-only 诊断须加载对应新版扩展并重新连接 MCP；更新文件不代表旧进程已生效。
+
+回复默认仅传新增正文，重复相同参数和幂等键至 `preview_ready`。核对完整签名、引用、收件人及附件，获授权后加 `approved_preview_sha256` 提交。旧版完整正文直发须显式选 `body_mode="full"`。
+
+回复全部需 `reply_self_v1`。预览传入原生 To/Cc/Bcc，默认 `exclude_self=true`，仅从 To、Cc 移除与 Thunderbird 所有已配置身份完整邮箱地址匹配的项（忽略大小写，含共享或代理身份）。不推断别名，不改 Bcc 或其他人的栏位。展示最终名单及 `excluded_self_addresses`，核实共享身份是否需要保留。明确保留时设 `exclude_self=false` 并按完整原生范围重新预览。确认时复用原始输入和键，不能用过滤后的名单替换预览输入。身份地址集合或范围变化、过滤后 To 为空时停止。仅在完整正文已获授权时使用 full 并传最终名单。普通回复、转发不变。
 
 ## 服务端能力档位
 
@@ -92,7 +96,7 @@ Harness 无关不等于操作系统无关。**当前原生部署面向 macOS**�
 - Python **3.10+**，推荐 **3.11**；依赖通过 uv **0.13.0** 和 `uv.lock` 安装。
 - 查询需要可读的本地 **mbox 文件**，支持 Inbox 和 Sent 已发送副本，适用于已有 Thunderbird 本地 POP 邮件。Sent 默认取 Inbox 同目录的 `Sent` 文件，也可单独配置；不会自动发现账户或待发 Outbox，不支持直接读取 Maildir。
 - 打开原生写信窗口需要 Thunderbird 安装在 `/Applications/Thunderbird.app`。
-- 创建草稿、直接发送、回复、转发或 prepare-only 诊断需要 Thunderbird **153+**、与源码匹配的 **0.12.0** 扩展及 native host；查询功能不需要扩展。
+- 创建草稿、直接发送、回复、转发或 prepare-only 诊断需要 Thunderbird **153+**、与源码匹配的 **0.12.3** 扩展及 native host；查询功能不需要扩展。
 - Node **22.23.0** 仅用于开发测试，日常运行 Python 服务不需要 Node。
 
 ## 快速开始
@@ -149,7 +153,7 @@ Qoder IDE 在设置 → MCP → My Servers → Add 中添加配置；CLI 按其�
 
 ### 4. 使用写信能力
 
-`compose_email` 只需本机 Thunderbird。`create_draft`、`send_email`、`reply_email`、`forward_email` 和 prepare-only 诊断都需要已启用的扩展及 native host；先通过 `get_send_capabilities` 确认 `ready=true`、实际发件身份和档位。直接发送、回复或转发还要求服务以 `direct_send` 启动。附件、草稿、HTML、回复、转发、诊断分别要求扩展支持 `attachments_v1`、`draft_v1`、`html_v1`、`reply_v1`、`forward_v1`、`forward_diagnostic_v1`。
+`compose_email` 只需本机 Thunderbird。`create_draft`、`send_email`、`reply_email`、`forward_email` 和 prepare-only 诊断都需要已启用的扩展及 native host；先通过 `get_send_capabilities` 确认 `ready=true`、实际发件身份和档位。直接发送、回复或转发还要求服务以 `direct_send` 启动。附件、草稿、HTML、回复、转发、诊断分别要求扩展支持 `attachments_v1`、`draft_v1`、`html_v1`、`reply_v1` + `reply_preview_v1`、`forward_v1`、`forward_diagnostic_v1`。
 
 按任务选择接口：只需保存草稿时调用 `create_draft`；用户已明确授权直接发送时调用 `send_email`。两者提交请求后，都用 `get_send_status` 查询结果：`drafted` 表示保存成功，`sent` 表示 Thunderbird 确认提交至发件服务器。`pending` 只是受理请求，不能据此宣称已经发送。
 

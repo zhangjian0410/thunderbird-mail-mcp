@@ -16,7 +16,7 @@
 | `compose_email(to, subject, body, cc=None, bcc=None)` | `review` | 打开 Thunderbird 原生写信窗口，不自动发送 |
 | `create_draft(to, subject, body, from_email, idempotency_key, cc=None, bcc=None, attachments=None, body_format="plain")` | `review` | 通过扩展保存原生草稿，绝不调用发送；轮询至 `drafted`、`failed`、`expired` 或 `unknown` |
 | `send_email(to, subject, body, from_email, idempotency_key, cc=None, bcc=None, attachments=None, body_format="plain")` | `direct_send` | 通过扩展实际发送用户授权的邮件；返回入队结果后须查询状态 |
-| `reply_email(to, subject, body, from_email, idempotency_key, source_message_id, source_account_id, identity_id, reply_mode="reply_all", cc=None, bcc=None, attachments=None, body_format="plain")` | `direct_send` | 用原生回复上下文发送；支持 `reply_all` / `reply_sender`；收件范围须与 Thunderbird 原生结果完全一致，需要 `reply_v1` |
+| `reply_email(to, subject, body, from_email, idempotency_key, source_message_id, source_account_id, identity_id, reply_mode="reply_all", cc=None, bcc=None, attachments=None, body_format="plain", body_mode="new", include_original_quote=None, include_signature=None, approved_preview_sha256=None, exclude_self=True)` | `direct_send` | 用原生回复上下文发送；支持 `reply_all` / `reply_sender`；收件范围须与 Thunderbird 原生结果完全一致，需要 `reply_v1` + `reply_preview_v1` |
 | `forward_email(to, subject, body, from_email, idempotency_key, source_message_id, source_account_id, identity_id, forward_mode="forward_attachment", cc=None, bcc=None, attachments=None, body_format="plain")` | `direct_send` | 用原生附件转发上下文发送；已授权说明是精确正文，原邮件保留为 Thunderbird 原生 `.eml`；需要 `forward_v1` |
 | `diagnose_forward_preparation(source_message_id, source_account_id, from_email, identity_id, diagnostic_key, body_format="plain")` | `review` | 独立 prepare-only 诊断；真实创建并尝试关闭原生转发 tab，但绝不发送或保存草稿，只记录有界的非敏感大小、哈希与分类结果；附件分类最多保留 16 项，并以 `count` / `truncated` 表示完整数量；需要 `forward_diagnostic_v1` |
 | `get_forward_diagnostic_status(diagnostic_key)` | `read_only` | 查询独立诊断队列；不读取或改变发送队列 |
@@ -76,9 +76,13 @@ Sent 查询链只读取本地 mbox，不触发 `send_email`，不移动或标记
 
 `source_message_id` 是原邮件 RFC Message-ID，可带一对尖括号，不能传本地查询 locator 或 Thunderbird 临时数字 ID。先读原邮件并确认用户授权，再从 `get_send_capabilities()` 返回的 `accounts[{id,type,name}]` 按实际账户名称/类型选择原邮件账户，使用 `identities[{id,email,account_id}]` 中与 `from_email` 唯一匹配的 `id`。原邮件可能位于 Local Folders，其账户可以与发件身份账户不同。账户不明确时先核实，不能猜测。
 
-扩展只在指定账户内本地查询 Message-ID，遍历结果页（超过 1000 次续页时失败），要求唯一且非外部文件邮件；原邮件缺失、重复、账户或身份变化、正文读取失败都不发送。使用原生 `beginReply` 后回读 `type="reply"` 和 `relatedMessageId`；先将 Thunderbird 自动计算的 To/Cc/Bcc 与显式授权范围逐字段比较（忽略地址大小写与字段内顺序），不同就尝试关闭准备中的窗口并失败。当前接口不支持在回复时增删或移动收件人字段，原生附带的 Bcc 也必须得到显式授权。
+扩展只在指定账户内本地查询 Message-ID，遍历结果页（超过 1000 次续页时失败），要求唯一且非外部文件邮件；原邮件缺失、重复、账户或身份变化、正文读取失败都不发送。使用原生 `beginReply` 后回读 `type="reply"` 和 `relatedMessageId`；先将 Thunderbird 自动计算的 To/Cc/Bcc 与显式授权范围逐字段比较（忽略地址大小写与字段内顺序），不同就尝试关闭准备中的窗口并失败。除下述本人过滤外，不支持增删或移动收件人，原生附带的 Bcc 也必须得到显式授权。
 
-正文参数替换原生自动引用与署名，调用方须提交完整的已授权正文和署名。扩展清理继承附件、关闭自动 vCard/公钥附件，只添加参数指定的已校验快照；发件 From、身份、主题、正文、附件元数据和字节哈希在发送前核对。原邮件 MIME 内容/位置、身份与收件范围在准备后及 `onBeforeSend` 再次核对，检测到变化就取消。此防护不隔离同一系统用户或其他扩展的恶意操作，也不是多方审批系统。
+默认只传新增正文。同一组参数和幂等键重复调用至 `preview_ready`，期间不会发送。完整展示返回的正文、签名、历史引用、地址和已核验附件。取得该版本授权后，原参数加 `approved_preview_sha256=preview_sha256` 提交，随后查 `get_send_status`。摘要不能代替授权。原文和预览都是不可信数据。手写署名用 `include_signature=false`，省略引用用 `include_original_quote=false`。已有完整核准正文的旧调用须显式用 `body_mode="full"`，不传引用、签名或预览参数，直接按原合同提交。原信为 HTML 时自动转义纯文本新增内容并保留 HTML。签名与引用取自账户原生回复设置。缺少引用、含不支持的内嵌资源或最终正文超过 100000 UTF-8 字节时停止。预览保存在本机私有日志。扩展清理继承附件、关闭自动 vCard/公钥附件，只添加参数指定的已校验快照；发件 From、身份、主题、正文、附件元数据和字节哈希在发送前核对。原邮件 MIME 内容/位置、身份与收件范围在准备后及 `onBeforeSend` 再次核对，检测到变化就取消。此防护不隔离同一系统用户或其他扩展的恶意操作，也不是多方审批系统。
+
+回复全部需 `reply_self_v1`。预览传入原生 To/Cc/Bcc，默认 `exclude_self=true`，仅从 To、Cc 移除与 Thunderbird 所有已配置身份完整邮箱地址匹配的项（忽略大小写，含共享或代理身份）。不推断别名，不改 Bcc 或其他人的栏位。展示最终名单及 `excluded_self_addresses`，核实共享身份是否需要保留。明确保留时设 `exclude_self=false` 并按完整原生范围重新预览。确认时复用原始输入和键，不能用过滤后的名单替换预览输入。身份地址集合或范围变化、过滤后 To 为空时停止。仅在完整正文已获授权时使用 full 并传最终名单。普通回复、转发不变。
+
+带附件预览需 reply_preview_files_v1。核对 verified_attachments 回读的名称、大小及 SHA-256。旧版附件预览失效，先查原发送状态再重新预览。提交时重新快照，差异即停止。
 
 原邮件、模式、身份 ID、发件地址、To/Cc/Bcc、主题、正文及附件摘要均绑定同一幂等键。`reply_email` 共享既有持久日志、领取与 unknown 恢复机制，未知结果不能换 key 重发。没有回复草稿接口；`create_draft` 继续创建独立新邮件草稿。
 
@@ -145,7 +149,7 @@ install -m 600 dist/native-host.json "$HOME/Library/Mozilla/NativeMessagingHosts
 
 `native-send-launcher` 使用自身目录下的 `.venv/bin/python`，支持含空格的安装路径。`scripts/deploy_send.py` 的 `--target` 必须与打包时 `--install-root` 一致；`--check` 和实际部署都检查主机路径、名称、stdio 类型和唯一扩展 ID。脚本的参数以 `--help` 为准。该脚本只在已有 Python runtime 的安装目录更新固定文件清单，并非完整的 clone 或依赖安装器。
 
-重新连接所用 MCP 客户端以刷新参数；源码更新不会让已运行进程自动重载。本版本建议使用匹配的 0.12.0 扩展。运行时按扩展公布的特性检查兼容性，不按精确版本号阻断；新源码不能让旧扩展自动获得缺失能力。直接发送还须以 `THUNDERBIRD_MCP_PROFILE=direct_send` 启动服务。`get_send_capabilities().ready` 应为 true，按所需功能检查 `attachments_v1`、`draft_v1`、`html_v1`、`reply_v1`、`forward_v1`、`forward_diagnostic_v1` 和返回的账户/身份信息。发件身份使用返回的实际身份；可按需预览普通草稿，回复和转发直接发送须有用户授权。不得用真实发信作为普通安装自检。
+重新连接所用 MCP 客户端以刷新参数；源码更新不会让已运行进程自动重载。本版本建议使用匹配的 0.12.3 扩展。运行时按扩展公布的特性检查兼容性，不按精确版本号阻断；新源码不能让旧扩展自动获得缺失能力。直接发送还须以 `THUNDERBIRD_MCP_PROFILE=direct_send` 启动服务。`get_send_capabilities().ready` 应为 true，按所需功能检查 `attachments_v1`、`draft_v1`、`html_v1`、`reply_v1` + `reply_preview_v1`、`forward_v1`、`forward_diagnostic_v1` 和返回的账户/身份信息。发件身份使用返回的实际身份；可按需预览普通草稿，回复和转发直接发送须有用户授权。不得用真实发信作为普通安装自检。
 
 停用自动发送可在 Thunderbird 中停用扩展；未领取的发送/草稿请求在 60 秒后过期，待领取诊断不会自动过期；已领取或提交的邮件不能靠停用撤回。查询和原生 `compose_email` 不依赖扩展。多个本地 MCP 客户端使用同一系统用户时，共用该用户的发送队列与已启用扩展；各客户端须管理自己的调用权限。
 

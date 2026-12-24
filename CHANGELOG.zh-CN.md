@@ -4,6 +4,16 @@
 
 公开源码历史从 [0.5.0](https://github.com/zhangjian0410/thunderbird-mail-mcp/commit/272e1702e30f900a2761457e7b869fbd02cad5f8) 开始，随后升级至 0.11.0 和 0.12.0。更早的里程碑沿用导入的项目记录；0.6.0、0.8.0、0.9.0 和 0.10.0 的说明随 0.11.0 源码一起公开，并非各自独立的公开版本提交。本文不据此推定单独的发布日期或标签。
 
+## 0.12.3 · 原生回复预览与回复全部收件人过滤
+
+本次公开更新一并包含 0.12.1 和 0.12.2 的改动。
+
+- **0.12.1 原生回复预览**。默认调用 `reply_email` 会先生成预览，新增正文位于 Thunderbird 原生签名和历史引用上方。核对完整邮件及收件人并取得授权后，使用原参数、原幂等键和 `approved_preview_sha256` 提交。摘要用于绑定审批版本，不能代替发送授权。旧调用方如需直接提交已明确批准的完整正文，请显式指定 `body_mode="full"`。手动签名用 `include_signature=false`，不引用原文用 `include_original_quote=false`。
+- **0.12.2 附件核验**。预览和发送共用附件准备流程。移除原邮件继承的附件后，从 Thunderbird 编辑器逐个回读本次附件，核对文件名、大小和 SHA-256。提交前检查 `verified_attachments`，文件变化时停止发送。旧版带附件预览须先核查原发送状态，再重新预览。
+- **0.12.3 回复全部过滤**。`reply_all` 默认从收件人和抄送人中排除已配置的身份地址，含共享身份。核对 `excluded_self_addresses` 和最终名单。如需保留原生名单，设置 `exclude_self=false`。密送及其他收件人的栏位不变。身份地址集合或收件范围发生变化时停止提交。
+
+请同步更新服务端、Native Host 和扩展，重新连接 MCP 客户端。核对预览能力 `reply_preview_v1`，带附件时还需 `reply_preview_files_v1`，回复全部还需 `reply_self_v1`。16 个工具和能力档位保持不变。详见[工具参考](docs/reference.zh-CN.md)。
+
 ## 文档维护（0.12.0 不变）
 
 - README 改为英文主版并保留完整中文版，增加语言导航。见 [README 更新](https://github.com/zhangjian0410/thunderbird-mail-mcp/commit/d5aa5329d1185d5ac4dc6ae8ad2fc5c6fa7ee6a1)。

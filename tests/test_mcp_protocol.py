@@ -112,14 +112,14 @@ class MCPProtocolTests(unittest.IsolatedAsyncioTestCase):
                 f'mail_sender.JOURNAL=mail_sender.SendJournal({str(journal)!r}); '
                 'mail_sender.JOURNAL.heartbeat('
                 '[{"id":"id1","email":"sender@example.com","account_id":"account1"}],'
-                '["reply_v1"],[{"id":"account1","type":"pop3"}]); '
+                '["reply_v1","reply_self_v1"],[{"id":"account1","type":"pop3"}]); '
                 f'runpy.run_path({str(ROOT/"server.py")!r},run_name="__main__")'
             )
             parameters = StdioServerParameters(command=sys.executable,args=['-B','-c',bootstrap],
                 env={'THUNDERBIRD_INBOX_PATH':str(temporary/'Inbox'),'THUNDERBIRD_SENT_PATH':str(temporary/'Sent'),
                      'THUNDERBIRD_MCP_PROFILE':'direct_send'},cwd=temporary)
             args = dict(to=['one@example.com'],cc=[],bcc=[],subject='Re: approved',body='Approved text',
-                        from_email='sender@example.com',idempotency_key='stdio-reply',
+                        from_email='sender@example.com',body_mode='full',idempotency_key='stdio-reply',
                         source_message_id='<original@example.test>',source_account_id='account1',identity_id='id1')
             with anyio.fail_after(30), (temporary/'stderr.log').open('w') as diagnostics:
                 async with stdio_client(parameters,errlog=diagnostics) as (reader,writer):
@@ -146,10 +146,10 @@ class MCPProtocolTests(unittest.IsolatedAsyncioTestCase):
                             self.assertTrue((await session.call_tool('reply_email',{**args,**change})).isError)
             from mail_sender import SendJournal
             store = SendJournal(journal)
-            job = store.claim(features=['reply_v1'])
+            job = store.claim(features=['reply_v1','reply_self_v1'])
             self.assertEqual(job['payload']['reply']['message_id'],'original@example.test')
             self.assertEqual(job['payload']['reply']['mode'],'reply_all')
-            self.assertIsNone(store.claim(features=['reply_v1']))
+            self.assertIsNone(store.claim(features=['reply_v1','reply_self_v1']))
 
     async def test_generic_stdio_clients_discover_and_read_without_a_harness(self):
         example = json.loads((ROOT / 'examples/mcp-stdio.json').read_text())

@@ -37,7 +37,7 @@ function fixture(mode='reply_all') {
       listAttachments:async()=>attached.map((a,i)=>({id:i,name:a.name,size:a.size})),
       removeAttachment:async(_id,id)=>attached.splice(id,1),
       addAttachment:async(_id,{file})=>{attached.push(file);return {id:attached.length-1};},
-      getAttachmentFile:async(_id,id)=>attached[id],
+      getAttachmentFile:async(...args)=>{assert.equal(args.length,1);return attached[args[0]];},
       onBeforeSend:{addListener:fn=>guards.add(fn),removeListener:fn=>guards.delete(fn)},
       saveMessage:async()=>{calls.saved++;throw Error('must never save');},
       sendMessage:async(tabId,options)=>{
@@ -290,4 +290,113 @@ test('HTML reply uses explicit HTML and browser canonicalization boundary; mutat
     if (previous === undefined) delete globalThis.DOMParser;
     else globalThis.DOMParser=previous;
   }
+});
+
+for (const mode of ['reply_all','reply_sender']) test('preview native history and approve '+mode,async()=>{
+  const f=fixture(mode), p=f.job.payload;
+  f.original.folder.path='/Sent';
+  f.original.author=p.from_email;
+  p.body='收到';
+  p.preview_options={quote:true,signature:true};
+  const begin=f.api.compose.beginReply;
+  f.api.compose.beginReply=async(...args)=>{
+    const tab=await begin(...args);
+    f.details().plainTextBody='\n-- \n我的署名\n\n2026 张三写道：\n> 原文\n>> 历史';
+    f.attached.push(new File(['old'],'old.pdf'));
+    return tab;
+  };
+  const result=await core.preview(f.job,f.api);
+  assert.equal(result.body,'收到\n\n-- \n我的署名\n\n2026 张三写道：\n> 原文\n>> 历史');
+  assert.equal(f.calls.send,0);assert.equal(f.calls.saved,0);
+  assert.equal(f.attached.length,0);
+  delete p.preview_options;
+  Object.assign(p,result,{preview_sha256:'review'});
+  f.api.messages.getFull=async id=>id===3 ? structuredClone(f.full) : {headers:{
+    'in-reply-to':['<original@example.test>'],references:['<ancestor@example.test> <original@example.test>']}};
+  const bytes=Buffer.from('new');
+  p.attachments=[{index:0,name:'new.txt',size:3,sha256:createHash('sha256').update(bytes).digest('hex')}];
+  const fetch=async()=>({data_base64:bytes.toString('base64'),next_offset:null});
+  const sent=await core.send(f.job,f.api,fetch);
+  assert.equal(sent.status,'sent');
+  assert.equal(sent.copy_status,'verified');
+  assert.equal(f.details().plainTextBody,result.body);
+  assert.deepEqual(f.attached.map(a=>a.name),['new.txt']);
+  f.full.body='changed';
+  assert.equal((await core.send(f.job,f.api,fetch)).status,'failed');
+  assert.equal(f.calls.delivered,1);
+});
+test('opt out, manual signature, duplicates, missing quotation',()=>{
+  const native={plainTextBody:'张三 12:00\n> 历史\n\n-- \nAlice'};
+  const merge=(body,quote,signature)=>core.mergeReply({body,preview_options:{quote,signature}},native);
+  assert.equal(merge('ok',false,true),'ok\n\n-- \nAlice');
+  assert.equal(merge('ok\nAlice',true,false),'ok\nAlice\n\n张三 12:00\n> 历史');
+  assert.equal(merge('ok',false,false),'ok');
+  assert.throws(()=>merge('ok\nAlice',true,true));
+  assert.throws(()=>merge('ok\n> 历史',true,true));
+  native.plainTextBody=''; assert.throws(()=>merge('ok',true,true));
+});
+
+test('plain input on HTML source preserves line breaks and escapes markup',()=>{
+  assert.equal(core.plainAsHtml('第一行\r\n<签名>&\n结束'),'<div>第一行<br>&lt;签名&gt;&amp;<br>结束</div>');
+});
+
+test('preview removes inherited files and rejects same-size editor substitution',async()=>{
+  const f=fixture(), p=f.job.payload;
+  p.preview_options={quote:false,signature:false};
+  f.attached.push(new File(['old'],'legacy.txt'));
+  p.attachments=[{index:0,name:'new.txt',size:3,type:'text/plain',sha256:createHash('sha256').update('new').digest('hex')}];
+  f.api.compose.getAttachmentFile=async()=>new File(['bad'],'new.txt');
+  const result=await core.preview(f.job,f.api,async()=>({data_base64:'bmV3',next_offset:null}));
+  assert.equal(result.status,'failed');
+  assert.deepEqual(f.attached.map(a=>a.name),['new.txt']);
+  assert.equal(f.calls.send,0);assert.equal(f.calls.saved,0);
+  assert.equal(f.calls.removed,1);
+});
+
+function crossAccount(exclude=true) {
+  const f=fixture(),p=f.job.payload;
+  const list=f.api.accounts.list;
+  f.api.accounts.list=async()=>[...await list(),{id:'other',identities:[{id:'id2',email:'Other@example.com'}]}];
+  const begin=f.api.compose.beginReply;
+  f.api.compose.beginReply=async(...args)=>{
+    const tab=await begin(...args);
+    f.details().to.push('Sender <sender@example.com>');
+    f.details().cc.push('Alias <OTHER@example.com>');
+    f.details().bcc=['other@example.com'];
+    return tab;
+  };
+  Object.assign(p,{exclude_self:exclude,identity_addresses:['other@example.com','sender@example.com'],
+    excluded_self_addresses:exclude?['other@example.com','sender@example.com']:[],bcc:['other@example.com']});
+  if(!exclude){p.to.push('sender@example.com');p.cc.push('other@example.com');}
+  return f;
+}
+for (const exclude of [true,false]) test('native reply-all self exclusion '+exclude,async()=>{
+  const f=crossAccount(exclude),p=f.job.payload;
+  p.preview_options={quote:false,signature:false};
+  const result=await core.preview(f.job,f.api);
+  assert.deepEqual(result.excluded_self_addresses,p.excluded_self_addresses);
+  for(const field of ['to','cc','bcc']) assert.deepEqual(f.details()[field],p[field]);
+  assert.equal(f.calls.send,0);
+  delete p.preview_options;
+  assert.equal((await core.send(f.job,f.api)).status,'sent');
+});
+test('self filter never tolerates unrelated scope changes or identity drift',async()=>{
+  for(const mutate of [
+    f=>f.job.payload.cc=[],
+    f=>f.job.payload.to.push('extra@example.com'),
+    f=>f.job.payload.bcc=[],
+    f=>f.job.payload.excluded_self_addresses=[],
+    f=>f.job.payload.identity_addresses.pop(),
+    f=>{f.job.payload.to.push(f.job.payload.cc.pop());}
+  ]) {
+    const f=crossAccount();mutate(f);
+    assert.equal((await core.send(f.job,f.api)).status,'failed');
+    assert.equal(f.calls.send,0);
+  }
+});
+test('adding self back after preparation is cancelled at onBeforeSend',async()=>{
+  const f=crossAccount(),send=f.api.compose.sendMessage;
+  f.api.compose.sendMessage=(...args)=>{f.details().cc.push('other@example.com');return send(...args);};
+  assert.equal((await core.send(f.job,f.api)).status,'failed');
+  assert.equal(f.calls.delivered,0);
 });

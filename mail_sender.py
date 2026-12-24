@@ -139,6 +139,23 @@ def snapshot_attachments(items):
     return metadata, blobs
 
 
+def identity_addresses(bridge):
+    identities = json.loads(bridge['identities'])
+    if not identities or any(not ADDRESS.fullmatch(i['email']) for i in identities):
+        raise ValueError('Cannot verify configured identity addresses')
+    return sorted({i['email'].lower() for i in identities})
+
+
+def reply_scope(request, bridge):
+    own = identity_addresses(bridge)
+    remove = set(own) if request['exclude_self'] else set()
+    final = {k: [a for a in request[k] if a.lower() not in remove] for k in ('to', 'cc')}
+    if not final['to']:
+        raise ValueError('No To recipient left after self exclusion; cannot promote Cc')
+    excluded = sorted({a.lower() for k in ('to','cc') for a in request[k] if a.lower() in remove})
+    return dict(**final, identity_addresses=own, excluded_self_addresses=excluded)
+
+
 class SendJournal:
     def __init__(self, path=STATE_PATH, clock=time.time):
         self.path = Path(path)
@@ -168,6 +185,10 @@ class SendJournal:
             conn.execute('''CREATE TABLE IF NOT EXISTS forward_diagnostics (
                 id TEXT PRIMARY KEY, payload TEXT NOT NULL, created REAL,
                 claimed REAL, token TEXT, state TEXT NOT NULL, result TEXT)''')
+            conn.execute('''CREATE TABLE IF NOT EXISTS reply_previews (
+                id TEXT PRIMARY KEY, binding TEXT, payload TEXT, created REAL, state TEXT, token TEXT, result TEXT)''')
+            conn.execute('''CREATE TABLE IF NOT EXISTS preview_files (
+                request_id TEXT, ordinal INTEGER, data BLOB NOT NULL, PRIMARY KEY(request_id,ordinal))''')
             conn.commit()
             conn.execute('BEGIN IMMEDIATE')
             yield conn
@@ -316,11 +337,134 @@ class SendJournal:
         with self.db() as db: row=db.execute('SELECT * FROM forward_diagnostics WHERE id=?',(key,)).fetchone()
         return {'diagnostic_id':key,'status':'not_found'} if not row else {'diagnostic_id':key,'status':row['state'],**(json.loads(row['result']) if row['result'] else {})}
 
-    def enqueue(self, key, payload, attachments=None, action='send'):
+    def native_reply(self, key, payload, attachments, options, approved):
+        """A preview is never a send job. Only promote an exact reviewed snapshot."""
+        self.validate_key(key)
+        request = validate_payload(payload)
+        if 'exclude_self' in payload and request['reply']['mode'] == 'reply_all':
+            request['exclude_self'] = payload['exclude_self']
+        refs = [(p.name, digest) for p, digest in attachment_references(attachments)]
+        # Older attachment previews only echoed references. Never promote them.
+        binding = self._digest([key, request, options, refs] + (['editor_files_v1'] if refs else []))
+        metadata, blobs = [], []
+        if refs:
+            with self.db() as db:
+                existing = db.execute('SELECT 1 FROM reply_previews WHERE id=?',(key,)).fetchone()
+            if not existing:
+                if approved is not None:
+                    raise ValueError('Missing attachment preview')
+                metadata, blobs = snapshot_attachments(attachments)
+        with self.db() as db:
+            row = db.execute('SELECT * FROM reply_previews WHERE id=?', (key,)).fetchone()
+            if row:
+                if row['binding'] != binding:
+                    raise ValueError('Reply preview key already bound')
+                if row['state'] != 'ready':
+                    if approved is not None:
+                        raise ValueError('No completed reply preview')
+                    state = 'failed' if self.clock()-row['created'] > 120 else row['state']
+                    return {'status': 'preview_'+state}
+                result = json.loads(row['result'])
+                files = result.get('verified_attachments', [])
+                if [(f['name'],f['sha256']) for f in files] != refs:
+                    raise ValueError('Missing attachment verification')
+                review = self._digest([binding, result])
+                if approved is None:
+                    public = {k:v for k,v in result.items() if k != 'identity_addresses'}
+                    return request | public | {
+                        'status':'preview_ready', 'preview_sha256':review,
+                        'attachments':files}
+                if approved != review:
+                    raise ValueError('Reply preview changed')
+            else:
+                if approved is not None or db.execute('SELECT 1 FROM sends WHERE id=?',(key,)).fetchone():
+                    raise ValueError('Missing preview or existing send key; check get_send_status')
+                bridge = db.execute('SELECT * FROM bridge WHERE id=1').fetchone()
+                features = db.execute('SELECT features FROM bridge_features WHERE id=1').fetchone()
+                if not bridge or not 0 <= self.clock()-bridge['seen'] <= 15 or not features or 'reply_preview_v1' not in json.loads(features[0]):
+                    raise ValueError('Update Thunderbird extension and native host for reply_preview_v1')
+                if refs and (not metadata or not {'attachments_v1','reply_preview_files_v1'} <= set(json.loads(features[0]))):
+                    raise ValueError('Update extension for reply_preview_files_v1')
+                matches = [i for i in json.loads(bridge['identities'])
+                           if i['email'].lower() == request['from_email'].lower()]
+                if len(matches)!=1 or matches[0]['id']!=request['reply']['identity_id'] or not matches[0].get('account_id'):
+                    raise ValueError('Reply identity mismatch')
+                job = dict(request, identity_id=matches[0]['id'], identity_account_id=matches[0]['account_id'],
+                           preview_options=options)
+                if 'exclude_self' in request:
+                    if 'reply_self_v1' not in json.loads(features[0]):
+                        raise ValueError('Upgrade extension for reply_self_v1')
+                    job.update(reply_scope(request, bridge))
+                if metadata:
+                    job['attachments'] = metadata
+                    db.executemany('INSERT INTO preview_files VALUES (?,?,?)',
+                                   [(key,i,data) for i,data in enumerate(blobs)])
+                db.execute('INSERT INTO reply_previews VALUES (?,?,?,?,?,?,?)',
+                           (key,binding,json.dumps(job),self.clock(),'pending',None,None))
+                return {'status':'preview_pending'}
+        return self.enqueue(key, request | result, attachments, reviewed=review)
+
+    def claim_preview(self, files_supported=False, self_supported=False):
+        with self.db() as db:
+            db.execute('''UPDATE reply_previews SET state='failed',payload=NULL,token=NULL
+                WHERE (state='pending' AND created<?) OR (state='running' AND created<?)''',
+                (self.clock()-60,self.clock()-120))
+            db.execute("DELETE FROM preview_files WHERE request_id IN (SELECT id FROM reply_previews WHERE state='failed')")
+            row = db.execute("SELECT * FROM reply_previews WHERE state='pending' AND created>=? ORDER BY created LIMIT 1",
+                             (self.clock()-60,)).fetchone()
+            if not row:
+                return None
+            job = json.loads(row['payload'])
+            if 'exclude_self' in job and not self_supported:
+                return None
+            if job.get('attachments') and not files_supported:
+                return None
+            token = secrets.token_hex(32)
+            db.execute("UPDATE reply_previews SET token=?,state='running' WHERE id=?", (token,row['id']))
+            return dict(request_id=row['id'],claim_token=token,payload=json.loads(row['payload']))
+
+    def finish_preview(self, key, token, result):
+        with self.db() as db:
+            row = db.execute("SELECT * FROM reply_previews WHERE id=? AND state='running'", (key,)).fetchone()
+            if not row or not isinstance(token,str) or not secrets.compare_digest(row['token'],token):
+                raise ValueError('Invalid preview claim')
+            job = json.loads(row['payload'])
+            expected = job.get('attachments', [])
+            fields = {'body','body_format','source_sha256'}
+            if expected:
+                fields.add('verified_attachments')
+            if 'exclude_self' in job:
+                fields.add('excluded_self_addresses')
+            valid = (isinstance(result,dict) and set(result)==fields
+                     and result.get('excluded_self_addresses') == job.get('excluded_self_addresses')
+                     and result.get('verified_attachments',[]) == expected
+                     and result['body_format'] in ('plain','html')
+                     and isinstance(result['body'],str) and result['body'].strip()
+                     and len(result['body'].encode())<=100000 and isinstance(result['source_sha256'],str)
+                     and re.fullmatch('[0-9a-f]{64}',result['source_sha256'])
+                     and self.clock()-row['created'] <= 120)
+            if valid and 'exclude_self' in job:
+                result = result | {k:job[k] for k in ('to','cc','identity_addresses')}
+            db.execute('DELETE FROM preview_files WHERE request_id=?',(key,))
+            db.execute('UPDATE reply_previews SET state=?,result=?,payload=NULL,token=NULL WHERE id=?',
+                       ('ready' if valid else 'failed',json.dumps(result) if valid else None,key))
+
+    def enqueue(self, key, payload, attachments=None, action='send', *, reviewed=None):
+        source_hash = payload.get('source_sha256')
+        verified = payload.get('verified_attachments', [])
+
         self.validate_key(key)
         if action not in ('send', 'draft'):
             raise ValueError('Unsupported action')
+        original = payload
         payload = validate_payload(payload)
+        if 'exclude_self' in original and payload.get('reply',{}).get('mode') == 'reply_all':
+            payload['exclude_self'] = original['exclude_self']
+            if reviewed:
+                for k in ('identity_addresses','excluded_self_addresses'):
+                    payload[k] = original[k]
+        if reviewed:
+            payload.update(source_sha256=source_hash, preview_sha256=reviewed)
         if (payload.get('reply') or payload.get('forward')) and action != 'send':
             raise ValueError('Reply and forward requests support immediate send only')
         # A retry refers to the immutable existing request, even if its source
@@ -331,9 +475,13 @@ class SendJournal:
             if previous is not None:
                 return previous
         metadata, blobs = snapshot_attachments(attachments)
+        if reviewed and metadata != verified:
+            raise ValueError('Files differ from the verified editor preview')
         queued = self._request_payload(payload, metadata, action)
         digest = self._digest(queued)
         with self.db() as db:
+            if payload.get('reply') and not reviewed and db.execute('SELECT 1 FROM reply_previews WHERE id=?',(key,)).fetchone():
+                raise ValueError('Key reserved by reply preview')
             # Another client may have inserted this key while files were read.
             previous = self._existing_request(db, key, payload, attachments, action)
             if previous is not None:
@@ -343,8 +491,17 @@ class SendJournal:
                 raise ValueError('Thunderbird send bridge offline; no message queued')
             feature_row = db.execute('SELECT features FROM bridge_features WHERE id=1').fetchone()
             features = json.loads(feature_row[0]) if feature_row else []
-            if (metadata and 'attachments_v1' not in features) or (action == 'draft' and 'draft_v1' not in features) or (queued.get('body_format') == 'html' and 'html_v1' not in features) or (queued.get('reply') and 'reply_v1' not in features) or (queued.get('forward') and 'forward_v1' not in features):
+            if (metadata and 'attachments_v1' not in features) or (action == 'draft' and 'draft_v1' not in features) or (queued.get('body_format') == 'html' and 'html_v1' not in features) or (queued.get('preview_sha256') and 'reply_preview_v1' not in features) or (queued.get('reply') and 'reply_v1' not in features) or (queued.get('forward') and 'forward_v1' not in features):
                 raise ValueError('Running Thunderbird extension does not support this request; update it first')
+            if 'exclude_self' in queued:
+                if 'reply_self_v1' not in features:
+                    raise ValueError('Upgrade extension for reply_self_v1')
+                own = identity_addresses(bridge)
+                if reviewed and own != queued['identity_addresses']:
+                    raise ValueError('Configured identities changed since preview')
+                if queued['exclude_self'] and any(a.lower() in own for k in ('to','cc') for a in queued[k]):
+                    raise ValueError('Full mode requires exact final To/Cc without self, or exclude_self=false')
+                queued['identity_addresses'] = own
             matches = [i for i in json.loads(bridge['identities']) if i['email'].lower() == queued['from_email'].lower()]
             if len(matches) != 1:
                 raise ValueError('from_email must match exactly one available Thunderbird identity')
@@ -394,15 +551,21 @@ class SendJournal:
         db.execute("UPDATE sends SET state='expired', payload=NULL WHERE state='pending' AND created<?", (self.clock()-60,))
         db.execute("DELETE FROM attachments WHERE request_id IN (SELECT id FROM sends WHERE state='expired')")
 
-    def attachment_chunk(self, key, token, index, offset):
+    def attachment_chunk(self, key, token, index, offset, *, preview=False):
         self.validate_key(key)
         if type(index) is not int or type(offset) is not int or index < 0 or offset < 0:
             raise ValueError('Invalid attachment index or offset')
         with self.db() as db:
-            row = db.execute('SELECT * FROM sends WHERE id=?', (key,)).fetchone()
-            if not row or row['state'] != 'sending' or not isinstance(token, str) or not secrets.compare_digest(row['token'] or '', token):
+            if preview:
+                row = db.execute("SELECT token FROM reply_previews WHERE id=? AND state='running' AND created>=?",
+                                 (key,self.clock()-120)).fetchone()
+                table = 'preview_files'
+            else:
+                row = db.execute("SELECT token FROM sends WHERE id=? AND state='sending'",(key,)).fetchone()
+                table = 'attachments'
+            if not row or not token or not isinstance(token,str) or not secrets.compare_digest(row['token'] or '',token):
                 raise ValueError('Invalid attachment claim')
-            blob = db.execute('SELECT length(data), substr(data,?,?) FROM attachments WHERE request_id=? AND ordinal=?',
+            blob = db.execute(f'SELECT length(data), substr(data,?,?) FROM {table} WHERE request_id=? AND ordinal=?',
                               (offset+1, 262144, key, index)).fetchone()
             if blob is None or offset > blob[0]:
                 raise ValueError('Invalid attachment offset')
@@ -419,7 +582,9 @@ class SendJournal:
             feature_row = db.execute('SELECT features FROM bridge_features WHERE id=1').fetchone()
             if features is None:
                 features = json.loads(feature_row[0]) if feature_row else []
-            if (payload.get('attachments') and 'attachments_v1' not in features) or (payload.get('action') == 'draft' and 'draft_v1' not in features) or (payload.get('body_format') == 'html' and 'html_v1' not in features) or (payload.get('reply') and 'reply_v1' not in features) or (payload.get('forward') and 'forward_v1' not in features):
+            if 'exclude_self' in payload and 'reply_self_v1' not in features:
+                return None
+            if (payload.get('attachments') and 'attachments_v1' not in features) or (payload.get('action') == 'draft' and 'draft_v1' not in features) or (payload.get('body_format') == 'html' and 'html_v1' not in features) or (payload.get('preview_sha256') and 'reply_preview_v1' not in features) or (payload.get('reply') and 'reply_v1' not in features) or (payload.get('forward') and 'forward_v1' not in features):
                 return None
             token = secrets.token_hex(32)
             db.execute("UPDATE sends SET state='sending', claimed=?, token=? WHERE id=?", (self.clock(), token, row['id']))

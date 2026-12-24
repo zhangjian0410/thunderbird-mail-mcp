@@ -4,6 +4,16 @@
 
 Public source history starts with [0.5.0](https://github.com/zhangjian0410/thunderbird-mail-mcp/commit/272e1702e30f900a2761457e7b869fbd02cad5f8), then advances to 0.11.0 and 0.12.0. Earlier milestones are preserved from the imported project notes. The 0.6.0, 0.8.0, 0.9.0, and 0.10.0 entries were published together with the 0.11.0 source, not as separate public version commits. No separate release dates or tags are implied.
 
+## 0.12.3 · Native reply previews and reply-all recipients
+
+This release includes the 0.12.1 and 0.12.2 changes in one public update.
+
+- **0.12.1 — Reply previews.** By default, `reply_email` now previews new text above Thunderbird’s native signature and quoted history. Review the entire message, including the recipients, before passing `approved_preview_sha256` with the original inputs and key. The digest binds the reviewed content and does not grant permission to send. Existing clients supplying a complete, explicitly approved message must opt into `body_mode="full"` for immediate submission. Use `include_signature=false` for a manual signature or `include_original_quote=false` to omit history.
+- **0.12.2 — Attachment verification.** Previews and sends now share attachment preparation. Inherited files are removed. Thunderbird reads back each requested file for name, size and SHA-256 checks. Review `verified_attachments` before submission. Changes block sending. Earlier file previews must be recreated after checking the original send status.
+- **0.12.3 — Reply-all filtering.** By default, `reply_all` excludes configured identity addresses from To and Cc, including shared identities. Review `excluded_self_addresses` and the final recipients. Set `exclude_self=false` to preserve the native list. Bcc and other recipients keep their original fields. Changes to the identity address set or recipient scope block submission.
+
+Upgrade the server, native host and extension together, then reconnect the MCP client. Check `reply_preview_v1`, `reply_preview_files_v1` for files and `reply_self_v1` for reply-all. The 16-tool catalog and capability profiles are unchanged. See the [tool reference](docs/reference.md).
+
 ## Documentation maintenance (0.12.0 unchanged)
 
 - Made English the primary README and retained a complete Chinese companion with language navigation. See [the README update](https://github.com/zhangjian0410/thunderbird-mail-mcp/commit/d5aa5329d1185d5ac4dc6ae8ad2fc5c6fa7ee6a1).

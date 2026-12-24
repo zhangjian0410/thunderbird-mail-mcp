@@ -50,6 +50,30 @@
     if (details.newsgroups?.length || details.followupTo?.length) throw new Error('Non-email reply scope');
   }
 
+  // Filter only the initial native scope. Editor and before-send checks
+  // must compare the actual recipients with the final approved fields.
+  async function nativeReplyScope(native,p,api) {
+    if (p.exclude_self === undefined) return sameRecipients(native,p,api);
+    if (p.reply.mode !== 'reply_all' || typeof p.exclude_self !== 'boolean') throw Error('Invalid reply policy');
+    const own = new Set(p.exclude_self ? p.identity_addresses : []);
+    const removed = new Set();
+    const projected = {...native};
+    for (const field of ['to','cc']) {
+      projected[field] = (await addresses(native[field],api)).filter(address=>{
+        if (!own.has(address)) return true;
+        removed.add(address);
+        return false;
+      });
+    }
+    if (!projected.to.length) throw Error('No To recipient left');
+    await sameRecipients(projected,p,api);
+    const excluded = [...removed].sort();
+    if (p.excluded_self_addresses !== undefined && stable(excluded)!==stable(p.excluded_self_addresses)) {
+      throw Error('Native self recipients changed');
+    }
+    return excluded;
+  }
+
   async function resolveOriginal(p, api) {
     const r = p.reply || p.forward;
     const matches = [];
@@ -82,6 +106,12 @@
   async function checkIdentity(p, api) {
     const source = p.reply || p.forward;
     const accounts = await api.accounts.list(false);
+    if (p.exclude_self !== undefined) {
+      const emails = accounts.flatMap(a=>(a.identities || []).map(i=>i.email.toLowerCase()));
+      if (!emails.length || stable([...new Set(emails)].sort()) !== stable(p.identity_addresses)) {
+        throw Error('Configured identities changed');
+      }
+    }
     const matches = accounts.flatMap(account => (account.identities || [])
       .filter(i => i.id === p.identity_id && i.email.toLowerCase() === p.from_email.toLowerCase())
       .map(identity => ({identity,account})));
@@ -95,7 +125,7 @@
     const attached = await api.compose.listAttachments(tab.id);
     const result = [];
     for (const attachment of attached) {
-      const file = await api.compose.getAttachmentFile(tab.id,attachment.id);
+      const file = await api.compose.getAttachmentFile(attachment.id);
       const hash = Array.from(new Uint8Array(await crypto.subtle.digest('SHA-256',await file.arrayBuffer())),
         b=>b.toString(16).padStart(2,'0')).join('');
       result.push({name:attachment.name,size:attachment.size,sha256:hash});
@@ -131,7 +161,7 @@
     for(let i=0;i<caller.length;i++){
       const item=listed[i+1],expected=caller[i];
       if(item.name!==expected.name||item.size!==expected.size) throw Error('Caller attachment metadata changed');
-      const file=await api.compose.getAttachmentFile(tab.id,item.id);
+      const file=await api.compose.getAttachmentFile(item.id);
       const hash=Array.from(new Uint8Array(await crypto.subtle.digest('SHA-256',await file.arrayBuffer())),b=>b.toString(16).padStart(2,'0')).join('');
       if(hash!==expected.sha256) throw Error('Caller attachment bytes changed');
     }
@@ -166,16 +196,14 @@
     } else if (details.isPlainText !== true || newlines(details.plainTextBody) !== newlines(p.body)) {
       throw new Error('Plain text body changed');
     }
-    const attached = await api.compose.listAttachments(tab.id);
+    if (p.preview_sha256 && p.body_format === 'html' && details.deliveryFormat !== 'both') throw Error('Delivery format changed');
+    const actual = await snapshotAttachments(tab,api);
     const expected = p.attachments || [];
-    if (attached.length !== expected.length || attached.some((a,i)=>a.name !== expected[i].name || a.size !== expected[i].size)) {
-      throw new Error('Attachments changed');
+    if (actual.length !== expected.length || actual.some((a,i) =>
+        a.name !== expected[i].name || a.size !== expected[i].size || a.sha256 !== expected[i].sha256)) {
+      throw new Error('Editor attachment metadata or bytes changed');
     }
-    for (let i = 0; i < attached.length; i++) {
-      const file = await api.compose.getAttachmentFile(tab.id,attached[i].id);
-      const hash = Array.from(new Uint8Array(await crypto.subtle.digest('SHA-256',await file.arrayBuffer())),b=>b.toString(16).padStart(2,'0')).join('');
-      if (hash !== expected[i].sha256) throw new Error('Attachment bytes changed');
-    }
+    return actual.map((a,i)=>({...expected[i],...a}));
   }
 
   async function checkForward(tab,p,original,prepared,api,details) {
@@ -199,8 +227,72 @@
     await atStage('forward_native_attachment',()=>checkForwardAttachments(tab,p,prepared,api));
   }
 
+  async function fingerprint(text) {
+    const bytes = await crypto.subtle.digest('SHA-256', new TextEncoder().encode(text));
+    return Array.from(new Uint8Array(bytes), b=>b.toString(16).padStart(2,'0')).join('');
+  }
+
+  function plainAsHtml(value) {
+    const escaped = value.replaceAll('&','&amp;').replaceAll('<','&lt;').replaceAll('>','&gt;');
+    return '<div>'+escaped.replace(/\r\n?|\n/g,'<br>')+'</div>';
+  }
+
+  function mergeReply(p, native) {
+    const {quote, signature} = p.preview_options;
+    if (p.body_format === 'html') {
+      const parse = value => new DOMParser().parseFromString(value,'text/html').body;
+      const editor = parse(native.body);
+      const added = parse(p.body);
+      const history = editor.querySelector('blockquote[type="cite"]');
+      const cite = editor.querySelector('.moz-cite-prefix');
+      if (quote && (!history || !cite || !history.textContent.trim() ||
+          added.querySelector('blockquote[type="cite"],.moz-cite-prefix'))) throw Error('Missing or duplicate citation');
+      const signatures = [...editor.querySelectorAll('.moz-signature')].filter(n=>!n.closest('blockquote'));
+      if (signatures.length > 1) throw Error('Ambiguous signature');
+      const sig = signatures[0];
+      if (signature && (added.querySelector('.moz-signature') ||
+          (sig?.textContent.trim() && added.textContent.trim().endsWith(sig.textContent.trim().replace(/^--\s*/,''))))) {
+        throw Error('Manual signature requires include_signature=false');
+      }
+      sig?.remove();
+      if (signature && sig) added.append(sig);
+      if (quote) added.append(cite,history);
+      // Embedded files must never silently become additional outgoing attachments.
+      if (added.querySelector('img,object,embed,iframe,video,audio,script,link,[background],[srcset]') ||
+          /url\s*\(/i.test(added.innerHTML)) throw Error('Unsupported embedded resource');
+      return added.innerHTML;
+    }
+    const text = newlines(native.plainTextBody || '').trimEnd();
+    const lines = text.split('\n');
+    const first = lines.findIndex(line=>/^ *>/.test(line));
+    let last = lines.findLastIndex(line=>/^ *>/.test(line));
+    let start = first-1;
+    while (start>=0 && !lines[start].trim()) start--;
+    if (quote && (first<0 || start<0 || /^ *>/m.test(p.body))) throw Error('Missing or duplicate citation');
+    // The attribution may wrap across several lines.
+    while (start>0 && lines[start-1].trim()) start--;
+    const history = first<0 ? '' : lines.slice(Math.max(start,0),last+1).join('\n');
+    const sig = first<0 ? text.trim() : [lines.slice(0,Math.max(start,0)).join('\n'),
+      lines.slice(last+1).join('\n')].map(s=>s.trim()).filter(Boolean).join('\n');
+    if (signature && sig && (p.body.trimEnd().endsWith(sig.replace(/^--\s*/,'')) || /^-- *$/m.test(p.body))) {
+      throw Error('Manual signature requires include_signature=false');
+    }
+    return [p.body, signature && sig, quote && history].filter(Boolean).join('\n\n');
+  }
+
+
+  async function preview(job, api, fetchAttachment) {
+    if (!job.payload.reply || !job.payload.preview_options) throw Error('Invalid preview');
+    return prepare(job,api,fetchAttachment,true);
+  }
+
   async function send(job, api, fetchAttachment) {
-    const p = job.payload;
+    if (job.payload.preview_options) throw Error('Preview cannot be sent');
+    return prepare(job,api,fetchAttachment,false);
+  }
+
+  async function prepare(job, api, fetchAttachment, previewOnly) {
+    const p = {...job.payload};
     if (p.body_format !== undefined && !['plain','html'].includes(p.body_format)) return {status:'failed',error:'Unsupported body format'};
     if (p.action && !['draft','send'].includes(p.action)) return {status:'failed',error:'Unsupported action'};
     if (p.reply && (!['reply_all','reply_sender'].includes(p.reply.mode) || p.reply.identity_id !== p.identity_id || p.action === 'draft')) {
@@ -214,7 +306,7 @@
     } catch (_) {
       return {status: 'failed', error: 'Cannot read sender identity; send was not attempted'};
     }
-    let tab, original, prepared, guard, removedListener, bindCreatedTab, creationStarted = false;
+    let excluded, tab, original, prepared, guard, removedListener, bindCreatedTab, creationStarted = false;
     let failureCode = p.forward ? 'forward_source_lookup' : undefined;
     let allowSend = false, blocked = true, guardCancelled = false;
     const releaseGuard = () => {
@@ -240,6 +332,15 @@
     };
     try {
       if (p.reply || p.forward) original = await atStage(failureCode || 'reply_source_lookup',()=>resolveOriginal(p,api));
+      if (p.preview_sha256 && await fingerprint(original.snapshot) !== p.source_sha256) throw Error('Reviewed source changed');
+      if (previewOnly && p.preview_options.quote && p.body_format !== 'html') {
+        const html = part => !/^attachment/i.test(part.contentDisposition || '') &&
+          (part.contentType === 'text/html' || (part.parts || []).some(html));
+        if (html(JSON.parse(original.snapshot).full)) {
+          p.body = plainAsHtml(p.body);
+          p.body_format = 'html';
+        }
+      }
       if (p.forward) failureCode = 'forward_raw_read';
       const forwardRaw = p.forward ? await atStage(failureCode,()=>snapshotForwardSource(original,api)) : null;
       const files = [];
@@ -308,8 +409,12 @@
         const native = await api.compose.getComposeDetails(tab.id);
         if (p.reply) {
           if (native.type !== 'reply' || native.relatedMessageId !== original.id || native.identityId !== p.identity_id) throw new Error('Not a native reply');
-          await sameRecipients(native,p,api);
-          // Replace auto quote/signature and remove inherited inline attachments.
+          excluded = await nativeReplyScope(native,p,api);
+          if (previewOnly) {
+            p.body = mergeReply(p,native);
+            details[p.body_format === 'html' ? 'body' : 'plainTextBody'] = p.body;
+          }
+          // Only caller-supplied snapshots may leave the composer.
           for (const attachment of await api.compose.listAttachments(tab.id)) await api.compose.removeAttachment(tab.id,attachment.id);
           await api.compose.setComposeDetails(tab.id,{...details,attachVCard:false,attachPublicPGPKey:false});
         } else {
@@ -332,7 +437,15 @@
         const attached = await api.compose.listAttachments(tab.id);
         if (attached.length !== files.length || attached.some((a,i)=>a.name !== files[i].name || a.size !== files[i].size)) throw new Error('Attachment list mismatch');
       }
-      if (p.reply) await checkReply(tab,p,original,api);
+      const verified = p.reply ? await checkReply(tab,p,original,api) : [];
+      if (previewOnly) {
+        const result = {body:p.body,body_format:p.body_format || 'plain',source_sha256:await fingerprint(original.snapshot)};
+        if (excluded !== undefined) result.excluded_self_addresses = excluded;
+        if (verified.length) result.verified_attachments = verified;
+        await api.tabs.remove(tab.id);
+        releaseGuard();
+        return result;
+      }
       if (p.forward) {failureCode = 'forward_final_guard'; await checkForward(tab,p,original,prepared,api);}
     } catch (error) {
       await closePrepared();
@@ -378,6 +491,12 @@
       try {
         const saved = await api.messages.get(copy.id);
         if (normalizeId(saved.headerMessageId) === normalizeId(outcome.headerMessageId) && saved.folder) {
+          if (p.reply && p.preview_sha256) {
+            const {headers} = await api.messages.getFull(saved.id);
+            const ids = key => (headers?.[key] || []).join(' ').match(/<[^<>]+>/g) || [];
+            const parent = '<'+p.reply.message_id+'>';
+            if (stable(ids('in-reply-to')) !== stable([parent]) || ids('references').at(-1) !== parent) continue;
+          }
           const {id, accountId, path, name} = saved.folder;
           copies.push({id: saved.id, folder: {id, accountId, path, name}});
         }
@@ -454,7 +573,7 @@
       result.reread={...attachmentSummary(listed),size:null,sha256:null,equal:false};
       if(listed.length!==1){stage='reread_compare';throw Error('mismatch');}
       stage='reread_get_file';
-      const rereadFile=await api.compose.getAttachmentFile(tab.id,listed[0].id);
+      const rereadFile=await api.compose.getAttachmentFile(listed[0].id);
       stage='reread_array_buffer';
       const rereadBytes=await rereadFile.arrayBuffer();result.reread.size=rereadBytes.byteLength;
       stage='reread_hash';
@@ -474,7 +593,7 @@
     return result;
   }
 
-  const exported = {send, execute, recover, diagnoseForward};
+  const exported = {preview, plainAsHtml, mergeReply, send, execute, recover, diagnoseForward};
   root.NativeSendCore = exported;
   if (typeof module !== 'undefined') module.exports = exported;
 })(globalThis);

@@ -42,7 +42,7 @@ function fixture(format='plain') {
       getComposeDetails:async()=>structuredClone(details),
       setComposeDetails:async(_id,changes)=>Object.assign(details,structuredClone(changes)),
       listAttachments:async()=>attached.map((file,id)=>({id,name:file.name,size:file.size})),
-      getAttachmentFile:async(_id,id)=>attached[id],
+      getAttachmentFile:async(id)=>attached[id],
       addAttachment:async(_id,{file})=>{attached.push(file);return {id:attached.length-1};},
       removeAttachment:async(_id,id)=>attached.splice(id,1),
       onBeforeSend:{addListener:fn=>guards.add(fn),removeListener:fn=>guards.delete(fn)},
@@ -147,7 +147,7 @@ test('caller attachment non-contiguous IDs use actual list mapping for byte veri
   const f=fixture(),bytes=Buffer.from('approved new attachment');
   f.job.payload.attachments=[{index:0,name:'approved.txt',size:bytes.length,type:'text/plain',sha256:createHash('sha256').update(bytes).digest('hex')}];
   f.api.compose.listAttachments=async()=>f.attached.map((file,index)=>({id:index?87:11,name:file.name,size:file.size}));
-  f.api.compose.getAttachmentFile=async(_tab,id)=>{if(id===11)throw Error('native eml unreadable');if(id===87)return f.attached[1];throw Error('wrong id');};
+  f.api.compose.getAttachmentFile=async(id)=>{if(id===11)throw Error('native eml unreadable');if(id===87)return f.attached[1];throw Error('wrong id');};
   assert.equal((await core.send(f.job,f.api,async()=>({data_base64:bytes.toString('base64'),next_offset:null}))).status,'sent');
   assert.equal(f.calls.delivered,1);
 });

@@ -17,8 +17,14 @@ def dispatch(message, journal):
         return journal.claim(features=message.get('features') or []) if message.get('accept') is True else None
     if message.get('op') == 'complete':
         return journal.complete(message.get('request_id'), message.get('claim_token'), message.get('result'))
-    if message.get('op') == 'attachment':
-        return journal.attachment_chunk(message.get('request_id'), message.get('claim_token'), message.get('index'), message.get('offset'))
+    if message.get('op') in ('attachment','preview_attachment'):
+        return journal.attachment_chunk(message.get('request_id'), message.get('claim_token'), message.get('index'), message.get('offset'),
+                                        preview=message['op']=='preview_attachment')
+    if message.get('op') == 'preview_poll':
+        return journal.claim_preview(files_supported=message.get('files_supported') is True,
+                                     self_supported=message.get('self_supported') is True)
+    if message.get('op') == 'preview_complete':
+        return journal.finish_preview(message.get('request_id'),message.get('claim_token'),message.get('result'))
     if message.get('op') == 'diagnostic_poll':
         return journal.claim_forward_diagnostic() if message.get('accept') is True else None
     if message.get('op') == 'diagnostic_complete':
